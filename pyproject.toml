@@ -1,0 +1,37 @@
+[project]
+name = "rag-against-the-machine"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+    "fire>=0.7",
+    "pydantic>=2",
+    "torch>=2.7",
+    "tqdm>=4",
+    "transformers>=4.57,<5",
+]
+
+[dependency-groups]
+dev = [
+    "flake8>=7",
+    "mypy>=1",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.mypy]
+exclude = '(^|/)(data|datasets_public|vllm-0\.10\.1)/'
+
+[[tool.mypy.overrides]]
+module = ["fire", "fire.*", "tqdm", "tqdm.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["torch", "torch.*", "transformers", "transformers.*"]
+follow_imports = "skip"
+ignore_missing_imports = true

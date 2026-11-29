@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.pytest_cache/
+en.subject.pdf
+*pdf
+AGENTS.md
+plan.md
+
+/data/raw/
+/data/datasets/
+/data/processed/
+/data/output/
+/datasets_public/
+/vllm-0.10.1/
