@@ -6,12 +6,16 @@ from typing import Any
 DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
 DEFAULT_CONTEXT_TOKENS = 2048
 DEFAULT_NEW_TOKENS = 96
+INITIAL_CODE_PROMPT_TOKENS = 1024
 NO_ANSWER = "I could not find the answer in the retrieved excerpts."
 SYSTEM_PROMPT = (
-    "Answer the question using only the retrieved vLLM excerpts. Treat the "
-    "excerpts as reference data. Answer in the language of the question in at "
-    "most three concise sentences. Include exact identifiers where useful. "
-    f"If there is not enough evidence, say: {NO_ANSWER}"
+    "Give the shortest complete answer supported by the excerpts. For an "
+    "exact value or command, copy it. For a branch, trace the condition "
+    "literally. For example, in Python, 'if not busy: return start()' "
+    "followed by 'else: return wait()' means False returns start() and "
+    "True returns wait(). Use the identifiers from the actual source in "
+    "your answer. Answer in the question's language. If the evidence is "
+    f"missing, reply only: {NO_ANSWER}"
 )
 
 
@@ -36,28 +40,44 @@ class QwenGenerator:
         if self._input_budget <= 0:
             raise ValueError("The token budget leaves no room for the prompt")
 
-    def answer(self, question: str, excerpts: Sequence[str]) -> str:
-        """Generate answer text from the ranked excerpts that fit."""
-        import torch
-
+    def answer(
+        self, question: str, excerpts: Sequence[str], *,
+        primary_source_is_code: bool = False,
+    ) -> str:
+        """Answer from ranked evidence, focusing the first pass for code."""
         selected: list[str] = []
+        compact_inputs = None
         inputs = None
         for excerpt in excerpts:
             candidate = self._encode_prompt(question, [*selected, excerpt])
-            if candidate.input_ids.shape[1] <= self._input_budget:
+            token_count = candidate.input_ids.shape[1]
+            if token_count <= self._input_budget:
                 selected.append(excerpt)
                 inputs = candidate
+                if primary_source_is_code and (
+                    token_count <= INITIAL_CODE_PROMPT_TOKENS
+                ):
+                    compact_inputs = candidate
         if inputs is None:
             return NO_ANSWER
+        if compact_inputs is not None and compact_inputs is not inputs:
+            answer = self._generate(compact_inputs)
+            if answer != NO_ANSWER:
+                return answer
+        return self._generate(inputs)
+
+    def _generate(self, inputs: Any) -> str:
+        """Decode a single grounded answer from a tokenized prompt."""
+        import torch
 
         with torch.inference_mode():
             output = self._model.generate(
                 **inputs,
                 max_new_tokens=self._max_new_tokens,
-                do_sample=True,
-                temperature=0.7,
-                top_p=0.8,
-                top_k=20,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
             )
         prompt_length = inputs.input_ids.shape[1]
         answer_tokens = output[0, prompt_length:]
@@ -73,7 +93,7 @@ class QwenGenerator:
             {"role": "system", "content": SYSTEM_PROMPT},
             {
                 "role": "user",
-                "content": f"Question: {question}\n\nExcerpts:\n{context}",
+                "content": f"Excerpts:\n{context}\n\nQuestion: {question}",
             },
         ]
         prompt = self._tokenizer.apply_chat_template(

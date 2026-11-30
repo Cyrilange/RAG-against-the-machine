@@ -121,7 +121,7 @@ Each `MinimalSource` contains `file_path`, `first_character_index`, and `last_ch
 
 Search output has two top-level fields. `k` is the number of sources requested, and `search_results` contains one row per question. Each row preserves `question_id` and `question` and provides up to `k` entries in `retrieved_sources`. Batch input has a `rag_questions` list, and the labeled version adds `answer` and `sources` to each question.
 
-`src/generation/answering.py` reads the excerpts using their source coordinates. `src/generation/qwen.py` formats the prompt and keeps as many ranked excerpts as fit in the token budget. The default budget is 2,048 tokens in total, including room for up to 96 answer tokens. Qwen runs in non-thinking mode and generates the answer text. Pydantic serializes the result to JSON.
+`src/generation/answering.py` reads the excerpts using their source coordinates. `src/generation/qwen.py` puts the question after the evidence and uses greedy decoding in non-thinking mode. The default budget is 2,048 tokens, including room for up to 96 answer tokens. When the top source is a Python file, Qwen first tries the highest-ranked evidence that fits a 1,024-token prompt. If it gives the configured “I could not find the answer” response, it retries with the remaining evidence that fits. Documentation-led questions use the full budget on the first pass. The output preserves all retrieved source coordinates.
 
 ## Chunking strategy
 
@@ -149,9 +149,9 @@ Batch retrieval opens the index once in read-only mode. Each question gets its o
 
 ## Performance analysis
 
-The local `evaluate` command joins predictions and reference answers by question ID. For each question, it measures the fraction of labeled sources found in the first `k` results and averages that fraction over the evaluated questions. A source counts as found when the paths match exactly and the overlapping characters cover at least 5% of the combined span, using intersection over union (IoU).
+The local `evaluate` command joins predictions and reference answers by question ID. For each question, it measures the fraction of labeled sources found in the first `k` results and averages that fraction over the evaluated questions. A source counts as found when the paths match exactly and the intersection over union (IoU) of the character ranges is strictly greater than 5%.
 
-With the supplied corpus and the default 2,000-character limit, one local run indexed **27,084 chunks in 4.3 seconds**. The two batch searches processed **199 questions in about 4.7 seconds** combined. The assignment allows up to five minutes to index the corpus and 90 seconds to search for 200 questions.
+On 30 November 2026 the full public corpus produced **27,084 chunks in 8.27 seconds** with the default 2,000-character limit. A single top-10 batch of **200 questions took 9.50 seconds** on this machine. It contained the 199 public questions and one repeat. The assignment allows five minutes for indexing and 90 seconds for that search.
 
 | Public dataset | Questions | Recall@1 | Recall@3 | Recall@5 | Recall@10 | Assignment target at 5 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -159,6 +159,8 @@ With the supplied corpus and the default 2,000-character limit, one local run in
 | Code | 99 | 35.4% | 51.5% | **59.6%** | 65.7% | 50% |
 
 The supplied Moulinette accepted the search outputs for both public datasets and reported the same scores as `evaluate` when retrieving up to ten sources. Adding identifier phrases improved code Recall@5 from 50.5% to 59.6% and documentation Recall@5 from 85.0% to 86.0%. These scores measure retrieval quality. Answer quality is assessed by checking generated answers against their excerpts.
+
+The full top-10 documentation answer run took **1 h 59 min** on CPU. All **100** output rows preserved their question IDs and source rankings. Of six answers reviewed against the passages, the AWS Neuron build steps and VLM2Vec pooling flag were correct. The GPTQModel example was truncated. The LoRA endpoint, usage patterns and Marlin MoE architecture answers missed the requested facts. For LoRA, the first passage contained the correct endpoint. Qwen copied a tracing URL from the eighth passage.
 
 ## Resources
 
@@ -174,4 +176,82 @@ The supplied Moulinette accepted the search outputs for both public datasets and
 
 ### Use of AI
 
-Codex helped turn the assignment into a plan, set up the Makefile and CLI scaffold, and explain character offsets and chunking through small examples. It also helped implement and test the chunkers, SQLite index, retrieval commands, and recall calculation, reorganize the code into the three stage folders, and draft this README.
+Codex helped turn the assignment into a plan, set up the Makefile and CLI scaffold, and explain character offsets and chunking through small examples. It also helped implement and test the chunkers, SQLite index, retrieval commands, recall calculation, Qwen generation, and semantic retrieval. It helped organize the code into the three stage folders and draft this README.
+
+
+## Bonuses
+
+Each optional feature earns one point when it works on a CPU-only campus machine and can be demonstrated. Semantic retrieval is available. The other four sections describe planned work.
+
+### Starting point
+
+The current CLI builds a SQLite FTS5 index, retrieves excerpts with BM25, and generates answers with `Qwen/Qwen3-0.6B`. The public results validated by the Moulinette are **86.0% Recall@5 for documentation** and **59.6% for code**. Use those scores as the baseline for any change to retrieval. [Performance analysis](#performance-analysis)
+
+In a four-row CPU check, `answer_dataset` returned the LoRA load endpoint, the value `1` for the ungrouped kernel call, and the correct polarity of `skip_sampler_cpu_output`. The fourth question had no evidence and received the configured fallback.
+
+### 1. Semantic embeddings
+
+**Goal** — Find excerpts whose meaning matches the question when they use different words.
+
+- `src/indexing/embeddings.py` uses `sentence-transformers/all-MiniLM-L6-v2` on CPU and encodes chunks in batches as 384-dimensional vectors. Inputs are limited to 256 encoder tokens. [MiniLM model card](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)
+- SQLite stores one normalized vector per chunk. Search returns the same file path and character offsets used by BM25.
+- `src/retrieval/semantic.py` encodes each question and ranks chunks by cosine similarity. `search`, `search_dataset`, and `answer` accept `--mode semantic`.
+
+Build the bonus index and run a paraphrased vLLM question. The separate database path lets you keep using your existing BM25 index. MiniLM downloads on the first run when its weights are absent from the local cache.
+
+```sh
+uv run python -m src index --semantic --index_path data/processed/semantic.sqlite3
+uv run python -m src search "How can I attach an adapter while the server is already running?" --mode semantic --k 5 --index_path data/processed/semantic.sqlite3
+```
+
+For a shorter CPU demo, add `--corpus_path vllm-0.10.1/docs/features` to the `index` command and use the local feature documentation as a subset. Use the full corpus for Recall@5 comparisons.
+
+**Demo** — Show the returned `MinimalSource` coordinates. To compare Recall@5 with BM25, use `search_dataset` with `--mode semantic`, the same database path, and a separate `--save_directory`. Evaluate the resulting JSON with the same reference datasets.
+
+### 2. Hybrid retrieval
+
+**Goal** — Use BM25 for exact identifiers and semantic search for paraphrases in a single ranked list.
+
+- Add the merge in `src/retrieval/hybrid.py`. Take candidates from both rankings and merge them by chunk ID with Reciprocal Rank Fusion. Each ranking contributes `1 / (c + rank)` to a chunk's score. A chunk found by both methods receives both contributions. [Reciprocal Rank Fusion paper](https://dl.acm.org/doi/10.1145/1571941.1572114)
+- Let `run_search` select lexical, semantic, or hybrid retrieval. Keep BM25 as the default and return the same top-`k` JSON shape in every mode. Give equal scores a deterministic tie-break.
+- Feed the hybrid results into the existing `answer` and `answer_dataset` flow so Qwen uses the selected excerpts.
+
+**Demo** — Run BM25, semantic search, and hybrid search on the same public questions. Compare Recall@5 and batch time. Show one question with an exact identifier and one paraphrased question so the reviewer can see what each method contributes.
+
+### 3. Incremental indexing
+
+**Goal** — Update the chunks for files that changed between two indexing runs.
+
+- Extend [`src/indexing/database.py`](src/indexing/database.py) with file fingerprints and index metadata. Compare the current corpus against the stored manifest to identify added, changed, and removed paths.
+- Reuse `chunk_python` and `chunk_markdown` for added and changed files. Replace their chunk rows and any semantic vectors. Remove rows for deleted files. Apply the updates in one transaction so the chunks and vectors describe the same corpus.
+- Record an index revision for cache invalidation. Report how many files were added, updated, and removed. Rebuild when settings such as the chunk size or encoder configuration change.
+
+**Demo** — Use a small temporary corpus. Build its index, edit one file, and run the update. Show that one file was reprocessed, another file's chunks were reused, and a deleted file disappears from search results. Compare the final results with a clean rebuild of that corpus.
+
+### 4. Caching
+
+**Goal** — Reduce search startup time and speed up repeated questions.
+
+- Add `src/retrieval/cache.py`. Cache the normalized query, `k`, retrieval mode, ranking settings, and index revision together with the resulting source coordinates. Keep question IDs and JSON formatting in `run_search`.
+- Cache prepared index data for semantic search so a new process can load a ready-to-use vector matrix. Reuse the opened index and encoder within a batch or local API process. Measure the cost of opening the persisted SQLite index as the lexical reference.
+- Use the index revision to reject stale entries after a full rebuild or incremental update. Set a size bound so stored queries cannot grow indefinitely.
+
+**Demo** — Time a cold search and repeated queries. Show that the repeated query produces identical sources and that a corpus change invalidates the cached result. Measure index startup and query latency separately.
+
+### 5. Local HTTP API
+
+**Goal** — Search the corpus and generate a grounded answer through a local HTTP interface.
+
+- Add a thin HTTP adapter in `src/api.py` and expose it through a `serve` command. Listen on `127.0.0.1` by default.
+- Provide `POST /search` and `POST /answer` with a question and `k`. Validate requests with Pydantic. Reuse `run_search` and `run_generation` and return their existing result schemas.
+- Let `run_generation` accept a shared, lazily loaded Qwen instance for the service. Serialize CPU inference so concurrent requests reuse that instance.
+
+**Demo** — Send the LoRA endpoint question to both routes with `curl`. Show that the search route returns source coordinates and that the answer route includes Qwen's answer. Check one invalid request and confirm that it returns a clear HTTP error.
+
+### Review checklist
+
+- [x] Record the mandatory `index`, `search_dataset`, Moulinette, and real `answer_dataset` checks.
+- [ ] Record CPU build time, search time, and Recall@5 for lexical, semantic, and hybrid modes on the same corpus.
+- [ ] Use a temporary corpus for file changes and cache invalidation during the demo.
+- [ ] Verify the CLI and HTTP JSON schemas stay compatible and run `make lint`.
+- [ ] Document the working bonus commands and measured results in the README as each feature lands.

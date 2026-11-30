@@ -18,6 +18,7 @@ from .chunking import (
     chunk_python,
     validate_chunk_size,
 )
+from .embeddings import store_embeddings
 
 DEFAULT_INDEX_PATH = Path("data/processed/index.sqlite3")
 SOURCE_SUFFIXES = {".md", ".py", ".rst", ".txt"}
@@ -29,6 +30,7 @@ def build_index(
     corpus_path: Path,
     index_path: Path,
     max_chunk_size: int = MAX_CHUNK_SIZE,
+    semantic: bool = False,
 ) -> int:
     """Write the corpus index and return the number of chunks it contains.
 
@@ -36,6 +38,7 @@ def build_index(
         corpus_path: Directory with the files to index.
         index_path: Destination SQLite database.
         max_chunk_size: Maximum number of characters stored per chunk.
+        semantic: Also store MiniLM vectors for semantic retrieval.
 
     Returns:
         Number of indexed chunks.
@@ -72,6 +75,8 @@ def build_index(
             count = cursor.rowcount
             if count <= 0:
                 raise ValueError(f"No indexable text found in {corpus_path}")
+            if semantic:
+                store_embeddings(connection, count)
 
         staging_path.replace(index_path)
     return count

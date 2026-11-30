@@ -51,4 +51,4 @@ def _matches(expected: MinimalSource, candidate: MinimalSource) -> bool:
     span = max(
         expected.last_character_index, candidate.last_character_index,
     ) - min(expected.first_character_index, candidate.first_character_index)
-    return overlap > 0 and overlap >= IOU_THRESHOLD * span
+    return overlap > 0 and overlap > IOU_THRESHOLD * span

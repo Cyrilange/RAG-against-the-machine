@@ -1,4 +1,24 @@
-29/11/2026
+# Recall overlap regression
+
+Run `uv run python -m doctest test.md` from the repository root. The supplied
+Moulinette scores the three predictions below as a miss, a miss, and a hit.
+
+```pycon
+>>> from src.models import MinimalSource
+>>> from src.retrieval.evaluation import _matches
+>>> reference = MinimalSource(
+...     file_path="example.py", first_character_index=0, last_character_index=100,
+... )
+>>> candidates = [
+...     reference.model_copy(update={"last_character_index": end})
+...     for end in (4, 5, 6)
+... ]
+>>> [_matches(reference, candidate) for candidate in candidates]
+[False, False, True]
+
+```
+
+## Public benchmark on 29 November 2026
 
 
 ./moulinette-ubuntu evaluate_student_search_results \

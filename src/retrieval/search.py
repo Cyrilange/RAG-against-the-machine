@@ -1,4 +1,4 @@
-"""Run lexical retrieval and write its JSON output."""
+"""Run retrieval and write the ranked sources as JSON."""
 
 from collections.abc import Sequence
 from contextlib import closing
@@ -14,6 +14,7 @@ from ..models import (
     StudentSearchResults,
     UnansweredQuestion,
 )
+from .semantic import SemanticRetriever
 
 DEFAULT_SEARCH_PATH = Path("data/output/search_results/search.json")
 
@@ -23,8 +24,11 @@ def run_search(
     questions: Sequence[UnansweredQuestion],
     k: int,
     show_progress: bool = False,
+    mode: str = "lexical",
 ) -> StudentSearchResults:
     """Return ranked sources for each question, preserving the input order."""
+    if mode not in ("lexical", "semantic"):
+        raise ValueError("Search mode must be lexical or semantic")
     results = StudentSearchResults(search_results=[], k=k)
     if k == 0 or not any(
         QUERY_TERM.search(item.question) for item in questions
@@ -40,18 +44,23 @@ def run_search(
         return results
 
     with closing(open_index(index_path)) as connection:
+        semantic = (
+            SemanticRetriever(connection) if mode == "semantic" else None
+        )
         with tqdm(
             total=len(questions), desc="Searching", unit="question",
             disable=not show_progress,
         ) as progress:
             for item in questions:
+                if semantic is None:
+                    sources = find_sources(connection, item.question, k)
+                else:
+                    sources = semantic.find_sources(item.question, k)
                 results.search_results.append(
                     MinimalSearchResults(
                         question_id=item.question_id,
                         question=item.question,
-                        retrieved_sources=find_sources(
-                            connection, item.question, k,
-                        ),
+                        retrieved_sources=sources,
                     )
                 )
                 progress.update()

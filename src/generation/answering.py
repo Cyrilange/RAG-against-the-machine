@@ -49,7 +49,11 @@ def run_generation(
                     generator = QwenGenerator(
                         model_name, max_context_tokens, max_new_tokens,
                     )
-                answer = generator.answer(result.question, excerpts)
+                first_path = Path(result.retrieved_sources[0].file_path)
+                answer = generator.answer(
+                    result.question, excerpts,
+                    primary_source_is_code=first_path.suffix.lower() == ".py",
+                )
             answers.append(MinimalAnswer(
                 question_id=result.question_id,
                 question=result.question,

@@ -17,23 +17,27 @@ from .retrieval.evaluation import recall_at_k
 from .retrieval.search import DEFAULT_SEARCH_PATH, run_search, save_results
 from .sources import RAW_CORPUS_PATH
 
-COMMAND_ERRORS = (OSError, OverflowError, TypeError, ValueError, sqlite3.Error)
-GENERATION_ERRORS = (*COMMAND_ERRORS, ImportError, RuntimeError)
+COMMAND_ERRORS = (
+    OSError, OverflowError, TypeError, ValueError, sqlite3.Error,
+    ImportError, RuntimeError,
+)
 
 
 def index(
     max_chunk_size: int = MAX_CHUNK_SIZE,
     corpus_path: str = str(RAW_CORPUS_PATH),
     index_path: str = str(DEFAULT_INDEX_PATH),
+    semantic: bool = False,
 ) -> str:
-    """Build a BM25 index from the selected corpus."""
+    """Build a BM25 index with optional MiniLM vectors."""
     try:
         count = build_index(
-            Path(corpus_path), Path(index_path), max_chunk_size,
+            Path(corpus_path), Path(index_path), max_chunk_size, semantic,
         )
     except COMMAND_ERRORS as error:
         raise SystemExit(f"Indexing failed: {error}") from None
-    return f"Indexed {count} chunks in {index_path}."
+    details = " with embeddings" if semantic else ""
+    return f"Indexed {count} chunks{details} in {index_path}."
 
 
 def search(
@@ -41,11 +45,12 @@ def search(
     k: int = 5,
     index_path: str = str(DEFAULT_INDEX_PATH),
     save_path: str = str(DEFAULT_SEARCH_PATH),
+    mode: str = "lexical",
 ) -> str:
     """Find and save the top k sources for a single question."""
     try:
         question = UnansweredQuestion(question=str(query))
-        results = run_search(Path(index_path), [question], k)
+        results = run_search(Path(index_path), [question], k, mode=mode)
         save_results(results, Path(save_path))
     except COMMAND_ERRORS as error:
         raise SystemExit(f"Search failed: {error}") from None
@@ -57,6 +62,7 @@ def search_dataset(
     k: int,
     save_directory: str,
     index_path: str = str(DEFAULT_INDEX_PATH),
+    mode: str = "lexical",
 ) -> str:
     """Find and save the top k sources for every question in a dataset."""
     try:
@@ -67,6 +73,7 @@ def search_dataset(
         dataset = RagDataset.model_validate_json(path.read_bytes())
         results = run_search(
             Path(index_path), dataset.rag_questions, k, show_progress=True,
+            mode=mode,
         )
         save_results(results, output)
     except COMMAND_ERRORS as error:
@@ -108,16 +115,18 @@ def answer(
     model_name: str = DEFAULT_MODEL,
     max_context_tokens: int = DEFAULT_CONTEXT_TOKENS,
     max_new_tokens: int = DEFAULT_NEW_TOKENS,
+    mode: str = "lexical",
 ) -> str:
     """Retrieve evidence and generate an answer to a single question."""
     try:
         question = UnansweredQuestion(question=str(query))
-        search_results = run_search(Path(index_path), [question], k)
+        search_results = run_search(Path(index_path), [question], k, mode=mode)
         answers = run_generation(
             search_results, model_name, max_context_tokens, max_new_tokens,
+            show_progress=True,
         )
         save_results(answers, Path(save_path))
-    except GENERATION_ERRORS as error:
+    except COMMAND_ERRORS as error:
         raise SystemExit(f"Answer generation failed: {error}") from None
     return answers.model_dump_json(indent=2)
 
@@ -143,7 +152,7 @@ def answer_dataset(
             show_progress=True,
         )
         save_results(answers, output)
-    except GENERATION_ERRORS as error:
+    except COMMAND_ERRORS as error:
         raise SystemExit(f"Dataset generation failed: {error}") from None
     return f"Saved {len(answers.search_results)} answers to {output}."
 
