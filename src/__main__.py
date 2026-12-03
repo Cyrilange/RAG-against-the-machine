@@ -28,11 +28,13 @@ def index(
     corpus_path: str = str(RAW_CORPUS_PATH),
     index_path: str = str(DEFAULT_INDEX_PATH),
     semantic: bool = False,
+    incremental: bool = False,
 ) -> str:
     """Build a BM25 index with optional MiniLM vectors."""
     try:
         count = build_index(
             Path(corpus_path), Path(index_path), max_chunk_size, semantic,
+            incremental,
         )
     except COMMAND_ERRORS as error:
         raise SystemExit(f"Indexing failed: {error}") from None
@@ -46,11 +48,15 @@ def search(
     index_path: str = str(DEFAULT_INDEX_PATH),
     save_path: str = str(DEFAULT_SEARCH_PATH),
     mode: str = "lexical",
+    cache_path: str | None = None,
 ) -> str:
     """Find and save the top k sources for a single question."""
     try:
         question = UnansweredQuestion(question=str(query))
-        results = run_search(Path(index_path), [question], k, mode=mode)
+        results = run_search(
+            Path(index_path), [question], k, mode=mode,
+            cache_path=Path(cache_path) if cache_path else None,
+        )
         save_results(results, Path(save_path))
     except COMMAND_ERRORS as error:
         raise SystemExit(f"Search failed: {error}") from None
@@ -63,6 +69,7 @@ def search_dataset(
     save_directory: str,
     index_path: str = str(DEFAULT_INDEX_PATH),
     mode: str = "lexical",
+    cache_path: str | None = None,
 ) -> str:
     """Find and save the top k sources for every question in a dataset."""
     try:
@@ -73,7 +80,7 @@ def search_dataset(
         dataset = RagDataset.model_validate_json(path.read_bytes())
         results = run_search(
             Path(index_path), dataset.rag_questions, k, show_progress=True,
-            mode=mode,
+            mode=mode, cache_path=Path(cache_path) if cache_path else None,
         )
         save_results(results, output)
     except COMMAND_ERRORS as error:
@@ -116,11 +123,15 @@ def answer(
     max_context_tokens: int = DEFAULT_CONTEXT_TOKENS,
     max_new_tokens: int = DEFAULT_NEW_TOKENS,
     mode: str = "lexical",
+    cache_path: str | None = None,
 ) -> str:
     """Retrieve evidence and generate an answer to a single question."""
     try:
         question = UnansweredQuestion(question=str(query))
-        search_results = run_search(Path(index_path), [question], k, mode=mode)
+        search_results = run_search(
+            Path(index_path), [question], k, mode=mode,
+            cache_path=Path(cache_path) if cache_path else None,
+        )
         answers = run_generation(
             search_results, model_name, max_context_tokens, max_new_tokens,
             show_progress=True,
@@ -157,6 +168,25 @@ def answer_dataset(
     return f"Saved {len(answers.search_results)} answers to {output}."
 
 
+def serve(
+    port: int = 8000,
+    index_path: str = str(DEFAULT_INDEX_PATH),
+    model_name: str = DEFAULT_MODEL,
+    mode: str = "lexical",
+    cache_path: str | None = None,
+) -> None:
+    """Serve the search and answer API on localhost."""
+    from .api import serve_local
+
+    try:
+        serve_local(
+            port, Path(index_path), model_name, mode,
+            Path(cache_path) if cache_path else None,
+        )
+    except COMMAND_ERRORS as error:
+        raise SystemExit(f"API failed: {error}") from None
+
+
 def main() -> None:
     """Run the Python Fire command-line interface."""
     commands = {
@@ -166,6 +196,7 @@ def main() -> None:
         "evaluate": evaluate,
         "answer": answer,
         "answer_dataset": answer_dataset,
+        "serve": serve,
     }
     if len(sys.argv) == 1:
         print("Usage: uv run python -m src <command> [options]")

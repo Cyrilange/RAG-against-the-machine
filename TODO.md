@@ -4,7 +4,7 @@ Updated 30 November 2026 against `en.subject.pdf` v2.0. All six mandatory CLI co
 
 ## Before the defense
 
-- [x] **Fix recall at the 5% overlap boundary.** Both evaluators score 4%, 5% and 6% overlap as 0, 0 and 1 respectively. Run `uv run python -m doctest test.md` to repeat the regression check.
+- [x] **Fix recall at the 5% overlap boundary.** Both evaluators score 4%, 5% and 6% overlap as 0, 0 and 1 respectively. Run `make test-doctest` to repeat the regression check.
 
 - [x] **Improve grounding on the two reproduced code questions.** With the same top-5 sources, CPU Qwen now returns **1** when `has_groups=False` and identifies **`sampling_metadata.skip_sampler_cpu_output`** with both branches correct. False gives immediate Pythonized results and true defers Pythonization. The previous prompt abstained on the first question and attributed the second decision to the sampling type.
 - [x] **Repeat the official public benchmark locally.** On 30 November the supplied Moulinette accepted both freshly generated top-10 result files. Recall@5 was **86.0% docs** (100 questions, target 80%) and **59.6% code** (99 questions, target 50%). The original corpus produced 27,084 chunks in **8.27 s** (limit 300 s). A separate batch of all 199 questions plus one repeat took **9.50 s** (limit 90 s for 200 questions).
@@ -37,8 +37,10 @@ Updated 30 November 2026 against `en.subject.pdf` v2.0. All six mandatory CLI co
 The subject grades bonuses after the mandatory workflow passes.
 
 - [x] **Semantic embeddings.** A fresh MiniLM index stored one 384-dimensional vector per chunk. Single and batch search worked on CPU. A query about a “punctured bike tire” ranked the passage about a “flat bicycle tyre” first.
-- [ ] Measure full-corpus semantic build time, search time and public Recall@5 before claiming benchmark results for this mode.
-- [ ] **Hybrid retrieval.** Merge BM25 and semantic rankings and compare the result with each on the same questions.
-- [ ] **Incremental indexing.** Demonstrate that editing one file updates its chunks and vectors while reusing unaffected files.
-- [ ] **Caching.** Demonstrate faster index startup and repeated queries, then verify that a changed index invalidates stale results.
-- [ ] **Local HTTP API.** Expose search and answer routes and demonstrate both on a CPU-only machine.
+- [x] Measure full-corpus semantic build time, search time and public Recall@5. See the three-mode comparison in README.md.
+- [x] **Hybrid retrieval.** Implement span-based reciprocal rank fusion. Offline fixtures cover fusion and the shared JSON format.
+- [x] Compare lexical, semantic and hybrid retrieval on the same public questions with the actual MiniLM checkpoint. Hybrid achieves 82.0% docs and 59.6% code Recall@5.
+- [x] **Incremental indexing.** Offline fixtures cover edits, additions, deletions, vector reuse, rebuild equivalence of stored spans, and rollback on failure.
+- [x] **Caching.** Reuse one prepared semantic index per process and persist bounded query results. Verify warm lexical results and snapshot invalidation.
+- [x] **Local HTTP API.** Verify loopback search, answer fallback and invalid requests.
+- [x] Replay a grounded HTTP answer with Qwen3-0.6B on CPU. The LoRA answer returned the expected `/v1/load_lora_adapter` endpoint.

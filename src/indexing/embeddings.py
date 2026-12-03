@@ -45,19 +45,24 @@ class MiniLMEncoder:
 
 
 def store_embeddings(
-    connection: sqlite3.Connection, chunk_count: int,
+    connection: sqlite3.Connection, chunk_count: int, after_rowid: int = 0,
 ) -> None:
-    """Store one float32 vector per chunk in the caller's transaction."""
-    encoder = MiniLMEncoder()
+    """Encode new rows in the caller's transaction."""
     connection.execute(
         """
-        CREATE TABLE chunk_embeddings (
+        CREATE TABLE IF NOT EXISTS chunk_embeddings (
             chunk_id INTEGER PRIMARY KEY,
             vector BLOB NOT NULL
         )
         """
     )
-    chunks = connection.execute("SELECT rowid, content FROM chunks")
+    if not chunk_count:
+        return
+    encoder = MiniLMEncoder()
+    chunks = connection.execute(
+        "SELECT rowid, content FROM chunks WHERE rowid > ? ORDER BY rowid",
+        (after_rowid,),
+    )
     with tqdm(total=chunk_count, desc="Embedding", unit="chunk") as progress:
         while batch := chunks.fetchmany(EMBEDDING_BATCH_SIZE):
             chunk_ids, texts = zip(*batch)

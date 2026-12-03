@@ -5,6 +5,7 @@ import sqlite3
 import sys
 from collections.abc import Iterable, Iterator
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -18,7 +19,7 @@ from .chunking import (
     chunk_python,
     validate_chunk_size,
 )
-from .embeddings import store_embeddings
+from .embeddings import SEMANTIC_MODEL, store_embeddings
 
 DEFAULT_INDEX_PATH = Path("data/processed/index.sqlite3")
 SOURCE_SUFFIXES = {".md", ".py", ".rst", ".txt"}
@@ -31,6 +32,7 @@ def build_index(
     index_path: Path,
     max_chunk_size: int = MAX_CHUNK_SIZE,
     semantic: bool = False,
+    incremental: bool = False,
 ) -> int:
     """Write the corpus index and return the number of chunks it contains.
 
@@ -39,6 +41,7 @@ def build_index(
         index_path: Destination SQLite database.
         max_chunk_size: Maximum number of characters stored per chunk.
         semantic: Also store MiniLM vectors for semantic retrieval.
+        incremental: Reuse chunks and vectors for unchanged files.
 
     Returns:
         Number of indexed chunks.
@@ -55,31 +58,168 @@ def build_index(
     if not corpus_path.is_dir():
         raise FileNotFoundError(f"Corpus directory not found: {corpus_path}")
 
-    files = sorted(_source_files(corpus_path))
     index_path.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=index_path.parent) as temp_dir:
+    lock_path = index_path.with_name(index_path.name + ".lock")
+    with (
+        closing(sqlite3.connect(lock_path, timeout=300)) as lock,
+        TemporaryDirectory(dir=index_path.parent) as temp_dir,
+    ):
+        lock.execute("BEGIN IMMEDIATE")
+        files = sorted(_source_files(corpus_path))
         staging_path = Path(temp_dir) / index_path.name
         with closing(sqlite3.connect(staging_path)) as connection, connection:
-            connection.execute(
-                """
-                CREATE VIRTUAL TABLE chunks USING fts5(
-                    content, file_path UNINDEXED,
-                    start_offset UNINDEXED, end_offset UNINDEXED
+            settings = (
+                str(corpus_path.resolve()), source_root.as_posix(),
+                str(max_chunk_size), SEMANTIC_MODEL if semantic else "", "1",
+            )
+            reused = incremental and _copy_snapshot(
+                index_path, connection, settings,
+            )
+            if not reused:
+                connection.execute(
+                    """
+                    CREATE VIRTUAL TABLE chunks USING fts5(
+                        content, file_path UNINDEXED,
+                        start_offset UNINDEXED, end_offset UNINDEXED
+                    )
+                    """
                 )
-                """
-            )
-            cursor = connection.executemany(
-                "INSERT INTO chunks VALUES (?, ?, ?, ?)",
-                _chunk_rows(files, corpus_path, source_root, max_chunk_size),
-            )
-            count = cursor.rowcount
+            if incremental:
+                count, publish = _update_chunks(
+                    connection, files, corpus_path, source_root,
+                    max_chunk_size, semantic, settings, reused,
+                )
+            else:
+                publish = True
+                cursor = connection.executemany(
+                    "INSERT INTO chunks VALUES (?, ?, ?, ?)",
+                    _chunk_rows(
+                        files, corpus_path, source_root, max_chunk_size,
+                    ),
+                )
+                count = cursor.rowcount
+                if semantic:
+                    store_embeddings(connection, count)
             if count <= 0:
                 raise ValueError(f"No indexable text found in {corpus_path}")
-            if semantic:
-                store_embeddings(connection, count)
 
-        staging_path.replace(index_path)
+        if publish:
+            staging_path.replace(index_path)
     return count
+
+
+def _copy_snapshot(
+    index_path: Path, target: sqlite3.Connection, settings: tuple[str, ...],
+) -> bool:
+    """Copy a compatible incremental snapshot into the staging database."""
+    if not index_path.is_file():
+        return False
+    with closing(open_index(index_path)) as source:
+        if not source.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'index_settings'",
+        ).fetchone():
+            return False
+        stored = source.execute("SELECT * FROM index_settings").fetchone()
+        if stored != settings:
+            return False
+        source.backup(target)
+    return True
+
+
+def _update_chunks(
+    connection: sqlite3.Connection, files: list[Path], corpus_path: Path,
+    source_root: Path, chunk_size: int, semantic: bool,
+    settings: tuple[str, ...], reused: bool,
+) -> tuple[int, bool]:
+    """Replace only changed chunks and vectors in a staged index."""
+    if not reused:
+        connection.execute(
+            "CREATE TABLE index_settings "
+            "(root, prefix, chunk_size, encoder, format)",
+        )
+        connection.execute(
+            "INSERT INTO index_settings VALUES (?, ?, ?, ?, ?)", settings,
+        )
+        connection.execute(
+            "CREATE TABLE file_manifest (path TEXT PRIMARY KEY, digest TEXT)",
+        )
+        connection.execute(
+            "CREATE TABLE file_chunks "
+            "(path TEXT, chunk_id INTEGER PRIMARY KEY)",
+        )
+        connection.execute(
+            "CREATE INDEX file_chunks_path ON file_chunks(path)",
+        )
+
+    connection.execute(
+        "CREATE TEMP TABLE pending (content, path, start, end)",
+    )
+    previous = dict(connection.execute(
+        "SELECT path, digest FROM file_manifest",
+    ))
+    changed = added = 0
+    for path in tqdm(files, desc="Checking files", unit="file"):
+        key = (source_root / path.relative_to(corpus_path)).as_posix()
+        text = path.read_text(encoding="utf-8")
+        digest = sha256(text.encode("utf-8")).hexdigest()
+        old_digest = previous.pop(key, None)
+        if digest == old_digest:
+            continue
+        if old_digest is None:
+            added += 1
+        else:
+            changed += 1
+        connection.execute(
+            "INSERT OR REPLACE INTO file_manifest VALUES (?, ?)",
+            (key, digest),
+        )
+        connection.executemany(
+            "INSERT INTO pending VALUES (?, ?, ?, ?)",
+            _file_chunks(path, key, text, chunk_size),
+        )
+        if old_digest is not None:
+            _delete_file_chunks(connection, key, semantic)
+
+    for key in previous:
+        _delete_file_chunks(connection, key, semantic)
+        connection.execute("DELETE FROM file_manifest WHERE path = ?", (key,))
+    if added or changed:
+        # All surviving vectors belong to rows at or below this boundary.
+        before = connection.execute(
+            "SELECT coalesce(max(rowid), 0) FROM chunks",
+        ).fetchone()[0]
+        inserted = connection.execute(
+            "INSERT INTO chunks SELECT * FROM pending ORDER BY rowid",
+        ).rowcount
+        connection.execute(
+            "INSERT INTO file_chunks SELECT file_path, rowid FROM chunks "
+            "WHERE rowid > ?", (before,),
+        )
+        if semantic:
+            store_embeddings(connection, inserted, before)
+    tqdm.write(
+        f"Files added: {added}, updated: {changed}, removed: {len(previous)}",
+        file=sys.stderr,
+    )
+    row = connection.execute("SELECT count(*) FROM chunks").fetchone()
+    count = int(row[0])
+    return count, bool(not reused or added or changed or previous)
+
+
+def _delete_file_chunks(
+    connection: sqlite3.Connection, path: str, semantic: bool,
+) -> None:
+    """Delete the cached rows and vectors belonging to one file."""
+    chunk_ids = "SELECT chunk_id FROM file_chunks WHERE path = ?"
+    if semantic:
+        connection.execute(
+            f"DELETE FROM chunk_embeddings WHERE chunk_id IN ({chunk_ids})",
+            (path,),
+        )
+    connection.execute(
+        "DELETE FROM chunks WHERE rowid IN (" + chunk_ids + ")", (path,),
+    )
+    connection.execute("DELETE FROM file_chunks WHERE path = ?", (path,))
 
 
 def search_index(
@@ -169,11 +309,15 @@ def _chunk_rows(
 
             relative_path = path.relative_to(corpus_path)
             source_path = (source_root / relative_path).as_posix()
-            if path.suffix.lower() == ".py":
-                chunk_file = chunk_python
-            else:
-                chunk_file = chunk_markdown
-            for source in chunk_file(source_path, text, max_chunk_size):
-                start = source.first_character_index
-                end = source.last_character_index
-                yield text[start:end], source.file_path, start, end
+            yield from _file_chunks(path, source_path, text, max_chunk_size)
+
+
+def _file_chunks(
+    path: Path, key: str, text: str, chunk_size: int,
+) -> Iterator[tuple[str, str, int, int]]:
+    """Produce chunk rows from the same decoded text used for fingerprints."""
+    chunk = chunk_python if path.suffix.lower() == ".py" else chunk_markdown
+    for source in chunk(key, text, chunk_size):
+        start = source.first_character_index
+        end = source.last_character_index
+        yield text[start:end], key, start, end

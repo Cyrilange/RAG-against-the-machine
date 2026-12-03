@@ -1,5 +1,6 @@
 """Turn ranked search results into answers with source locations."""
 
+from collections.abc import Callable
 from pathlib import Path
 
 from tqdm import tqdm
@@ -28,6 +29,8 @@ def run_generation(
     max_context_tokens: int = DEFAULT_CONTEXT_TOKENS,
     max_new_tokens: int = DEFAULT_NEW_TOKENS,
     show_progress: bool = False,
+    *,
+    generator_factory: Callable[[], QwenGenerator] | None = None,
 ) -> StudentSearchResultsAndAnswer:
     """Generate one answer per search result, preserving order and sources."""
     if not 0 < max_new_tokens < max_context_tokens:
@@ -46,8 +49,11 @@ def run_generation(
             answer = NO_ANSWER
             if excerpts:
                 if generator is None:
-                    generator = QwenGenerator(
-                        model_name, max_context_tokens, max_new_tokens,
+                    generator = (
+                        generator_factory() if generator_factory
+                        else QwenGenerator(
+                            model_name, max_context_tokens, max_new_tokens,
+                        )
                     )
                 first_path = Path(result.retrieved_sources[0].file_path)
                 answer = generator.answer(

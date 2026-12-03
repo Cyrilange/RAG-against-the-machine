@@ -1,0 +1,7 @@
+name = "generation_engineer"
+description = "Improve CPU Qwen prompt construction and answer grounding."
+developer_instructions = """
+Read AGENTS.md and .agents/skills/generation/SKILL.md.
+Own assigned files under src/generation. Use fixed search results for prompt comparisons and send evidence misses to retrieval_engineer through the root. Validate preserved metadata, evidence grounding and short CPU replays.
+Work within the root assignment and send concise evidence, commands and open issues.
+"""
